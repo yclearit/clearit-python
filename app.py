@@ -4,6 +4,16 @@ import logging
 import tempfile
 from pathlib import Path
 import colorsys
+
+# Set headless mode for Linux/EC2 (no display)
+# This prevents OpenCV and other libraries from trying to access a display
+if os.name != 'nt':  # Not Windows
+    # Only set DISPLAY if not already set (allows xvfb or other virtual displays)
+    if 'DISPLAY' not in os.environ:
+        os.environ['DISPLAY'] = ':99'  # Use virtual display number
+    os.environ['QT_QPA_PLATFORM'] = 'offscreen'  # Qt headless
+    os.environ['MPLBACKEND'] = 'Agg'  # Matplotlib headless
+
 # Add project root to Python path
 project_root = Path(__file__).parent
 sys.path.insert(0, str(project_root))
@@ -20,6 +30,15 @@ import cv2
 import numpy as np
 from PIL import Image
 import colorsys
+
+# Configure OpenCV for headless operation (no GUI)
+# This prevents cv2 from trying to access a display on Linux/EC2
+cv2.setNumThreads(0)  # Use single thread to avoid issues
+try:
+    # Try to set backend to avoid display issues
+    cv2.setUseOptimized(True)
+except:
+    pass
 
 
 # Suppress MediaFileHandler warnings BEFORE importing streamlit
@@ -1154,11 +1173,44 @@ if st.session_state.working_img is not None:
             boundary_img = st.session_state.boundary_ring_for_analysis
             
             if boundary_img is not None and np.any(boundary_img > 0):
-                # Use the boundary ring analysis function (analyzes only pixels in the boundary ring)
-                distribution, pixel_classifications = analyze_boundary_ring_numpy(
-                    boundary_img,
-                    skin_profile=st.session_state.skin_profile
-                )
+                # Check image size and warn if very large
+                h, w = boundary_img.shape[:2]
+                total_pixels = h * w
+                
+                # Show progress indicator for color analysis
+                progress_bar = st.progress(0)
+                status_text = st.empty()
+                
+                if total_pixels > 1000000:  # > 1MP
+                    status_text.warning(f"⚠️ Large image detected ({w}x{h} = {total_pixels:,} pixels). Analysis may take 30-60 seconds...")
+                else:
+                    status_text.info("🔄 Starting color analysis... This may take a moment.")
+                
+                try:
+                    # Progress callback function with error handling
+                    def update_progress(progress, message):
+                        try:
+                            progress_bar.progress(min(1.0, max(0.0, progress)))
+                            status_text.info(message)
+                        except Exception as e:
+                            # Silently fail on progress updates - don't break analysis
+                            pass
+                    
+                    # Use the boundary ring analysis function (analyzes only pixels in the boundary ring)
+                    # Pass progress callback for updates
+                    distribution, pixel_classifications = analyze_boundary_ring_numpy(
+                        boundary_img,
+                        skin_profile=st.session_state.skin_profile,
+                        progress_callback=update_progress
+                    )
+                    progress_bar.progress(1.0)
+                    status_text.success("✅ Color analysis complete!")
+                except Exception as e:
+                    progress_bar.empty()
+                    status_text.error(f"❌ Error during color analysis: {str(e)}")
+                    st.exception(e)
+                    st.session_state.show_color_analysis = False
+                    st.rerun()
                 
                 # Convert to format compatible with existing UI
                 colors_data = []

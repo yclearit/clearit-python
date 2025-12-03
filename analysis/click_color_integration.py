@@ -473,29 +473,67 @@ def classify_color(r, g, b, skin_profile=None):
 # ---------------------------
 # Enhanced analysis function that stores pixel data
 # ---------------------------
-def analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=None):
+def analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=None, progress_callback=None):
     """
     Analyze PIL image and return both distribution results and pixel classifications.
     sampling_rate: 1 = analyze every pixel (for accurate highlighting)
     Returns: (distribution_list, pixel_classifications_dict)
     
     ENSURE: Each pixel is classified to exactly ONE color category with NO OVERLAP.
+    
+    Args:
+        pil_image: PIL Image to analyze
+        sampling_rate: Sampling rate (currently unused, kept for compatibility)
+        skin_profile: Optional skin profile for classification
+        progress_callback: Optional function(progress, message) for progress updates
     """
     img = pil_image.convert("RGBA")
     arr = np.array(img)  # shape (H, W, 4)
     h, w, _ = arr.shape
     
+    if progress_callback:
+        try:
+            progress_callback(0.1, f"🔄 Processing image ({w}x{h} pixels)...")
+        except:
+            pass  # Ignore callback errors
+    
     counts = {}
     pixel_classifications = {}
     
-    # Analyze every pixel for accurate highlighting
-    # Each pixel is processed exactly once and gets exactly one classification
-    for y in range(h):
-        for x in range(w):
-            r, g, b, a = arr[y, x]
-            if a < 128:  # Skip transparent pixels
-                continue
-                
+    # Optimize: Extract all valid pixels at once using numpy
+    # Get alpha channel to find valid pixels
+    alpha = arr[:, :, 3]
+    valid_mask = alpha >= 128  # Valid pixels (not transparent)
+    
+    if progress_callback:
+        try:
+            valid_count = np.sum(valid_mask)
+            progress_callback(0.2, f"🔄 Found {valid_count:,} valid pixels to analyze...")
+        except:
+            pass
+    
+    # Extract RGB values for valid pixels only
+    valid_pixels = arr[valid_mask, :3]  # Shape: (N, 3) where N = number of valid pixels
+    valid_coords = np.column_stack(np.where(valid_mask))  # Shape: (N, 2) - (y, x) coordinates
+    
+    if progress_callback:
+        try:
+            progress_callback(0.3, f"🔄 Classifying {len(valid_pixels):,} pixels...")
+        except:
+            pass
+    
+    # Process pixels in batches for progress updates
+    batch_size = max(1000, len(valid_pixels) // 20)  # At least 20 progress updates
+    total_pixels = len(valid_pixels)
+    
+    for batch_start in range(0, total_pixels, batch_size):
+        batch_end = min(batch_start + batch_size, total_pixels)
+        batch_pixels = valid_pixels[batch_start:batch_end]
+        batch_coords = valid_coords[batch_start:batch_end]
+        
+        # Process batch
+        for idx, (r, g, b) in enumerate(batch_pixels):
+            y, x = batch_coords[idx]
             # Classify pixel - this function uses if-elif-else to ensure exactly one result
             cls = classify_color(int(r), int(g), int(b), skin_profile=skin_profile)
             
@@ -506,6 +544,20 @@ def analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=None)
             if cls in ("white", "other", "skin"):
                 continue
             counts[cls] = counts.get(cls, 0) + 1
+        
+        # Update progress
+        if progress_callback:
+            try:
+                progress = 0.3 + 0.5 * (batch_end / total_pixels)  # 30-80% for classification
+                progress_callback(progress, f"🔄 Classified {batch_end:,}/{total_pixels:,} pixels...")
+            except:
+                pass
+    
+    if progress_callback:
+        try:
+            progress_callback(0.8, "🔄 Processing results...")
+        except:
+            pass
     
     # === ENFORCE NO OVERLAP: Verify and fix any pixel that appears in multiple categories ===
     # Build reverse mapping: color -> set of pixels
@@ -611,12 +663,23 @@ def analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=None)
     if total_classified_pixels != total_in_distribution:
         print(f"WARNING: Pixel count mismatch - classified: {total_classified_pixels}, in distribution: {total_in_distribution}")
     
+    if progress_callback:
+        try:
+            progress_callback(1.0, f"✅ Analysis complete! Found {len(distribution)} color(s).")
+        except:
+            pass
+    
     return distribution, merged_pixel_classifications
 
-def analyze_boundary_ring_numpy(boundary_ring_bgr, skin_profile=None):
+def analyze_boundary_ring_numpy(boundary_ring_bgr, skin_profile=None, progress_callback=None):
     """
     Analyze boundary ring image (numpy array in BGR format) using click_color logic.
     Returns same format as analyze_image_pil_with_pixels
+    
+    Args:
+        boundary_ring_bgr: Boundary ring image in BGR format
+        skin_profile: Optional skin profile for classification
+        progress_callback: Optional function(progress, message) for progress updates
     """
     # Convert BGR to RGB
     rgb_image = cv2.cvtColor(boundary_ring_bgr, cv2.COLOR_BGR2RGB)
@@ -625,7 +688,7 @@ def analyze_boundary_ring_numpy(boundary_ring_bgr, skin_profile=None):
     pil_image = Image.fromarray(rgb_image)
     
     # Use the same analysis function
-    return analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=skin_profile)
+    return analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=skin_profile, progress_callback=progress_callback)
 
 def analyze_masked_region_numpy(image_bgr, binary_mask, skin_profile=None):
     """
