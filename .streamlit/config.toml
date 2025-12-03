@@ -1,0 +1,7 @@
+[logger]
+level = "warning"
+
+[server]
+enableCORS = false
+enableXsrfProtection = false
+
