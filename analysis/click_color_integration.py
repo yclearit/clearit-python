@@ -483,7 +483,7 @@ def analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=None,
     
     Args:
         pil_image: PIL Image to analyze
-        sampling_rate: Sampling rate (currently unused, kept for compatibility)
+        sampling_rate: Sampling rate - use adaptive sampling for large images
         skin_profile: Optional skin profile for classification
         progress_callback: Optional function(progress, message) for progress updates
     """
@@ -512,9 +512,31 @@ def analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=None,
         except:
             pass
     
+    # Adaptive sampling: For very large images, sample pixels instead of processing all
+    # This dramatically speeds up processing on slower systems
+    total_valid = np.sum(valid_mask)
+    max_pixels_to_process = 500000  # Process max 500K pixels for reasonable speed
+    
+    if total_valid > max_pixels_to_process:
+        # Sample pixels uniformly
+        sampling_rate_adaptive = max(1, total_valid // max_pixels_to_process)
+        if progress_callback:
+            try:
+                progress_callback(0.25, f"🔄 Large image detected. Sampling 1 in {sampling_rate_adaptive} pixels for faster analysis...")
+            except:
+                pass
+    else:
+        sampling_rate_adaptive = 1
+    
     # Extract RGB values for valid pixels only
     valid_pixels = arr[valid_mask, :3]  # Shape: (N, 3) where N = number of valid pixels
     valid_coords = np.column_stack(np.where(valid_mask))  # Shape: (N, 2) - (y, x) coordinates
+    
+    # Apply sampling if needed
+    if sampling_rate_adaptive > 1:
+        indices = np.arange(0, len(valid_pixels), sampling_rate_adaptive)
+        valid_pixels = valid_pixels[indices]
+        valid_coords = valid_coords[indices]
     
     if progress_callback:
         try:
@@ -523,7 +545,7 @@ def analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=None,
             pass
     
     # Process pixels in batches for progress updates
-    batch_size = max(1000, len(valid_pixels) // 20)  # At least 20 progress updates
+    batch_size = max(5000, len(valid_pixels) // 20)  # Larger batches, at least 20 progress updates
     total_pixels = len(valid_pixels)
     
     for batch_start in range(0, total_pixels, batch_size):
@@ -531,7 +553,7 @@ def analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=None,
         batch_pixels = valid_pixels[batch_start:batch_end]
         batch_coords = valid_coords[batch_start:batch_end]
         
-        # Process batch
+        # Process batch - vectorize where possible
         for idx, (r, g, b) in enumerate(batch_pixels):
             y, x = batch_coords[idx]
             # Classify pixel - this function uses if-elif-else to ensure exactly one result
@@ -545,11 +567,12 @@ def analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=None,
                 continue
             counts[cls] = counts.get(cls, 0) + 1
         
-        # Update progress
+        # Update progress more frequently for large images
         if progress_callback:
             try:
                 progress = 0.3 + 0.5 * (batch_end / total_pixels)  # 30-80% for classification
-                progress_callback(progress, f"🔄 Classified {batch_end:,}/{total_pixels:,} pixels...")
+                if batch_end % (batch_size * 2) == 0 or batch_end == total_pixels:
+                    progress_callback(progress, f"🔄 Classified {batch_end:,}/{total_pixels:,} pixels...")
             except:
                 pass
     

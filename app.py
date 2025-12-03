@@ -58,22 +58,17 @@ class SuppressMediaFileHandlerStderr:
             text = text.decode('utf-8', errors='ignore')
         
         # Check the entire text block first (faster)
+        # Also check for the timestamp pattern that Streamlit uses
         if "MediaFileHandler" in text or "Missing file" in text:
-            # Filter line by line
-            lines = text.split('\n') if '\n' in text else [text]
-            filtered_lines = [line for line in lines 
-                            if "MediaFileHandler" not in line and "Missing file" not in line]
+            # Completely suppress these messages
+            return
+        
+        # Also check for the specific error pattern with timestamp
+        if "MediaFileHandler:" in text and ("Missing file" in text or ".png" in text):
+            return
             
-            # Only write if there are non-filtered lines
-            if filtered_lines:
-                output = '\n'.join(filtered_lines)
-                if output.strip():  # Only write if there's actual content
-                    self.original_stderr.write(output)
-                    if not output.endswith('\n') and '\n' in text:
-                        self.original_stderr.write('\n')
-        else:
-            # No MediaFileHandler content, write as-is
-            self.original_stderr.write(text)
+        # No MediaFileHandler content, write as-is
+        self.original_stderr.write(text)
     
     def flush(self):
         self.original_stderr.flush()
@@ -138,11 +133,15 @@ class MediaFileHandlerFilter(logging.Filter):
             return True
 
 # Apply filter to all loggers
-for logger_name in ["", "root", "streamlit", "streamlit.runtime", "streamlit.runtime.media_file_manager"]:
+for logger_name in ["", "root", "streamlit", "streamlit.runtime", "streamlit.runtime.media_file_manager", "streamlit.web.cli"]:
     logger = logging.getLogger(logger_name)
     logger.addFilter(MediaFileHandlerFilter())
     # Set level to WARNING to suppress INFO level MediaFileHandler messages
     logger.setLevel(logging.WARNING)
+    
+    # Also set handlers to ERROR level
+    for handler in logger.handlers:
+        handler.setLevel(logging.ERROR)
 
 # Try to patch MediaFileHandler directly if it exists
 try:
@@ -1173,7 +1172,7 @@ if st.session_state.working_img is not None:
             boundary_img = st.session_state.boundary_ring_for_analysis
             
             if boundary_img is not None and np.any(boundary_img > 0):
-                # Check image size and warn if very large
+                # Check image size and downsample if too large for faster processing
                 h, w = boundary_img.shape[:2]
                 total_pixels = h * w
                 
@@ -1181,10 +1180,25 @@ if st.session_state.working_img is not None:
                 progress_bar = st.progress(0)
                 status_text = st.empty()
                 
-                if total_pixels > 1000000:  # > 1MP
-                    status_text.warning(f"⚠️ Large image detected ({w}x{h} = {total_pixels:,} pixels). Analysis may take 30-60 seconds...")
+                # Downsample large images for faster analysis (we don't need pixel-perfect accuracy)
+                # Keep max dimension at 1000px for reasonable processing time
+                max_dimension = 1000
+                if max(h, w) > max_dimension:
+                    scale_factor = max_dimension / max(h, w)
+                    new_w = int(w * scale_factor)
+                    new_h = int(h * scale_factor)
+                    boundary_img_resized = cv2.resize(boundary_img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+                    status_text.info(f"🔄 Downsampling image from {w}x{h} to {new_w}x{new_h} for faster analysis...")
+                    # Store scale factor for mapping results back to original coordinates
+                    scale_factor_stored = scale_factor
                 else:
-                    status_text.info("🔄 Starting color analysis... This may take a moment.")
+                    boundary_img_resized = boundary_img
+                    scale_factor_stored = 1.0
+                
+                if total_pixels > 500000:  # > 500K pixels
+                    status_text.warning(f"⚠️ Large image detected. Analysis may take 10-30 seconds...")
+                else:
+                    status_text.info("🔄 Starting color analysis...")
                 
                 try:
                     # Progress callback function with error handling
@@ -1199,10 +1213,20 @@ if st.session_state.working_img is not None:
                     # Use the boundary ring analysis function (analyzes only pixels in the boundary ring)
                     # Pass progress callback for updates
                     distribution, pixel_classifications = analyze_boundary_ring_numpy(
-                        boundary_img,
+                        boundary_img_resized,
                         skin_profile=st.session_state.skin_profile,
                         progress_callback=update_progress
                     )
+                    
+                    # Scale pixel classifications back to original image coordinates if we downsampled
+                    if scale_factor_stored != 1.0:
+                        pixel_classifications_scaled = {}
+                        for (x, y), color in pixel_classifications.items():
+                            # Scale coordinates back to original size
+                            orig_x = int(x / scale_factor_stored)
+                            orig_y = int(y / scale_factor_stored)
+                            pixel_classifications_scaled[(orig_x, orig_y)] = color
+                        pixel_classifications = pixel_classifications_scaled
                     progress_bar.progress(1.0)
                     status_text.success("✅ Color analysis complete!")
                 except Exception as e:
