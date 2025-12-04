@@ -52,22 +52,27 @@ class SuppressMediaFileHandlerStderr:
         # Suppress any line containing MediaFileHandler or Missing file
         if not text:
             return
-            
-        # Handle both single lines and multi-line text
-        if isinstance(text, bytes):
-            text = text.decode('utf-8', errors='ignore')
+        
+        # Preserve original type (bytes or str)
+        is_bytes = isinstance(text, bytes)
+        
+        # Convert to string for checking, but preserve original for writing
+        if is_bytes:
+            text_str = text.decode('utf-8', errors='ignore')
+        else:
+            text_str = text
         
         # Check the entire text block first (faster)
         # Also check for the timestamp pattern that Streamlit uses
-        if "MediaFileHandler" in text or "Missing file" in text:
+        if "MediaFileHandler" in text_str or "Missing file" in text_str:
             # Completely suppress these messages
             return
         
         # Also check for the specific error pattern with timestamp
-        if "MediaFileHandler:" in text and ("Missing file" in text or ".png" in text):
+        if "MediaFileHandler:" in text_str and ("Missing file" in text_str or ".png" in text_str):
             return
             
-        # No MediaFileHandler content, write as-is
+        # No MediaFileHandler content, write as-is (preserve original type)
         self.original_stderr.write(text)
     
     def flush(self):
@@ -95,7 +100,19 @@ if not os.environ.get("STREAMLIT_DEBUG"):
             self.original_stdout = original_stdout
         
         def write(self, text):
-            if text and ("MediaFileHandler" not in text and "Missing file" not in text):
+            if not text:
+                return
+            
+            # Preserve original type (bytes or str)
+            is_bytes = isinstance(text, bytes)
+            
+            # Convert to string for checking, but preserve original for writing
+            if is_bytes:
+                text_str = text.decode('utf-8', errors='ignore')
+            else:
+                text_str = text
+            
+            if "MediaFileHandler" not in text_str and "Missing file" not in text_str:
                 self.original_stdout.write(text)
         
         def flush(self):
@@ -836,17 +853,26 @@ if st.session_state.working_img is not None:
     # Fixed boundary width at 7.5%
     boundary_fraction = 0.075
     
-    if np.any(binary_mask):  # Only extract if mask has content
-        # Extract boundary ring from the mask
-        boundary_ring = MaskPostprocessor.extract_boundary_ring_from_binary_mask(
-            edited_img, binary_mask, boundary_fraction=boundary_fraction
-        )
-        # Debug
-        boundary_pixels = np.sum(boundary_ring > 0)
-        if boundary_pixels == 0:
-            st.warning(f"⚠️ Mask has {np.sum(binary_mask)} pixels but boundary extraction returned 0 pixels")
-    else:
-        # Create empty boundary if mask is empty
+    # Ensure boundary_ring is always initialized
+    try:
+        if np.any(binary_mask):  # Only extract if mask has content
+            # Extract boundary ring from the mask
+            boundary_ring = MaskPostprocessor.extract_boundary_ring_from_binary_mask(
+                edited_img, binary_mask, boundary_fraction=boundary_fraction
+            )
+            # Ensure boundary_ring is not None
+            if boundary_ring is None:
+                boundary_ring = np.zeros_like(edited_img)
+            # Debug
+            boundary_pixels = np.sum(boundary_ring > 0)
+            if boundary_pixels == 0:
+                st.warning(f"⚠️ Mask has {np.sum(binary_mask)} pixels but boundary extraction returned 0 pixels")
+        else:
+            # Create empty boundary if mask is empty
+            boundary_ring = np.zeros_like(edited_img)
+    except Exception as e:
+        # Fallback: create empty boundary on error
+        st.warning(f"⚠️ Error extracting boundary ring: {str(e)}")
         boundary_ring = np.zeros_like(edited_img)
     
     # Store the boundary ring for analysis (only the outer edge region, not the entire mask)
@@ -958,10 +984,20 @@ if st.session_state.working_img is not None:
                     
                     st.info(f"🔴 Highlighting {color_to_highlight.replace('_', ' ').title()}: {highlighted_count} pixels")
 
-            # Resize for display only
-            enhanced_display = ImageUtils.resize_for_display(enhanced)
-            st.image(enhanced_display, channels="RGB")
-            st.caption(f"📐 Canvas: 450×300")
+            # Resize for display only - ensure image is always shown
+            try:
+                enhanced_display = ImageUtils.resize_for_display(enhanced)
+                st.image(enhanced_display, channels="RGB")
+                st.caption(f"📐 Canvas: 450×300")
+            except Exception as e:
+                # Fallback: show original image if display fails
+                st.error(f"Error displaying enhanced image: {str(e)}")
+                try:
+                    fallback_display = ImageUtils.resize_for_display(edited_img)
+                    st.image(fallback_display, channels="RGB")
+                    st.caption(f"📐 Canvas: 450×300 (fallback)")
+                except:
+                    st.error("Failed to display image")
 
         # Skin Profile Selection Section
         st.markdown("---")
