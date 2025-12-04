@@ -53,11 +53,8 @@ class SuppressMediaFileHandlerStderr:
         if not text:
             return
         
-        # Preserve original type (bytes or str)
-        is_bytes = isinstance(text, bytes)
-        
-        # Convert to string for checking, but preserve original for writing
-        if is_bytes:
+        # Convert bytes to string for checking and writing (stderr is a text stream)
+        if isinstance(text, bytes):
             text_str = text.decode('utf-8', errors='ignore')
         else:
             text_str = text
@@ -72,8 +69,8 @@ class SuppressMediaFileHandlerStderr:
         if "MediaFileHandler:" in text_str and ("Missing file" in text_str or ".png" in text_str):
             return
             
-        # No MediaFileHandler content, write as-is (preserve original type)
-        self.original_stderr.write(text)
+        # No MediaFileHandler content, write as string (stderr expects strings)
+        self.original_stderr.write(text_str)
     
     def flush(self):
         self.original_stderr.flush()
@@ -103,17 +100,14 @@ if not os.environ.get("STREAMLIT_DEBUG"):
             if not text:
                 return
             
-            # Preserve original type (bytes or str)
-            is_bytes = isinstance(text, bytes)
-            
-            # Convert to string for checking, but preserve original for writing
-            if is_bytes:
+            # Convert bytes to string for checking and writing (stdout is a text stream)
+            if isinstance(text, bytes):
                 text_str = text.decode('utf-8', errors='ignore')
             else:
                 text_str = text
             
             if "MediaFileHandler" not in text_str and "Missing file" not in text_str:
-                self.original_stdout.write(text)
+                self.original_stdout.write(text_str)
         
         def flush(self):
             self.original_stdout.flush()
