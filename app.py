@@ -990,12 +990,18 @@ if st.session_state.working_img is not None:
                 st.write("**Current Mask**")
                 mask_display = np.stack([binary_mask * 255] * 3, axis=-1)
                 mask_display_resized = ImageUtils.resize_for_display(mask_display)
+                # Convert PIL Image to numpy array to avoid MediaFileHandler caching issues
+                if isinstance(mask_display_resized, Image.Image):
+                    mask_display_resized = np.array(mask_display_resized)
                 st.image(mask_display_resized, channels="RGB")
                 st.caption(f"📐 Canvas: 450×300")
             with col_debug2:
                 st.write("**Boundary Ring**")
                 if boundary_ring is not None:
                     boundary_display = ImageUtils.resize_for_display(boundary_ring)
+                    # Convert PIL Image to numpy array to avoid MediaFileHandler caching issues
+                    if isinstance(boundary_display, Image.Image):
+                        boundary_display = np.array(boundary_display)
                     st.image(boundary_display, channels="RGB")
                     st.caption(f"📐 Canvas: 450×300")
                 else:
@@ -1061,6 +1067,9 @@ if st.session_state.working_img is not None:
             # Resize for display only - ensure image is always shown
             try:
                 enhanced_display = ImageUtils.resize_for_display(enhanced)
+                # Convert PIL Image to numpy array to avoid MediaFileHandler caching issues
+                if isinstance(enhanced_display, Image.Image):
+                    enhanced_display = np.array(enhanced_display)
                 st.image(enhanced_display, channels="RGB")
                 st.caption(f"📐 Canvas: 450×300")
             except Exception as e:
@@ -1068,6 +1077,9 @@ if st.session_state.working_img is not None:
                 st.error(f"Error displaying enhanced image: {str(e)}")
                 try:
                     fallback_display = ImageUtils.resize_for_display(edited_img)
+                    # Convert PIL Image to numpy array to avoid MediaFileHandler caching issues
+                    if isinstance(fallback_display, Image.Image):
+                        fallback_display = np.array(fallback_display)
                     st.image(fallback_display, channels="RGB")
                     st.caption(f"📐 Canvas: 450×300 (fallback)")
                 except:

@@ -1,0 +1,16 @@
+# Core dependencies
+streamlit==1.40.1
+streamlit-drawable-canvas
+streamlit-cropper
+
+# Image processing
+opencv-python-headless  # Use headless version for Ubuntu/Linux (no GUI dependencies)
+Pillow
+numpy
+
+# Machine Learning / ONNX
+onnxruntime
+
+# Note: If you need GPU support, use onnxruntime-gpu instead:
+# onnxruntime-gpu
+
