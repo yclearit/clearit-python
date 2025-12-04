@@ -25,7 +25,73 @@ from analysis.click_color_integration import (
     classify_color,
     rgb_to_hsv
 )
-from streamlit_drawable_canvas import st_canvas
+# Fix for streamlit_drawable_canvas compatibility with newer Streamlit versions
+# This must be done BEFORE importing streamlit_drawable_canvas
+# Patch streamlit.elements.image to have image_to_url for backward compatibility
+def patch_streamlit_image_compatibility():
+    """Patch streamlit.elements.image to work with streamlit_drawable_canvas
+    
+    This handles the difference between Streamlit versions:
+    - Streamlit < 1.28: image_to_url is in streamlit.elements.image
+    - Streamlit >= 1.28: image_to_url moved to streamlit.elements.lib.image_utils
+    
+    We patch streamlit.elements.image to always have image_to_url for backward compatibility.
+    """
+    # Import streamlit.elements.image first to ensure the module exists
+    try:
+        import streamlit.elements.image as st_image
+    except ImportError:
+        # If we can't import it, we can't patch it - this shouldn't happen
+        # But on Ubuntu, module loading might be different, so we try to import streamlit first
+        try:
+            import streamlit
+            import streamlit.elements.image as st_image
+        except ImportError:
+            return
+    
+    # Only patch if it doesn't already have image_to_url
+    if hasattr(st_image, 'image_to_url'):
+        return  # Already patched or exists
+    
+    # Strategy: Try new location first (Streamlit >= 1.28, like Ubuntu 1.52.0)
+    # Then fall back to old location (Streamlit < 1.28, like Windows 1.40.1)
+    # Finally create a shim if neither works
+    image_to_url_func = None
+    
+    # Try new location first (for Ubuntu/Streamlit 1.52.0)
+    try:
+        from streamlit.elements.lib.image_utils import image_to_url as new_image_to_url
+        image_to_url_func = new_image_to_url
+    except (ImportError, AttributeError):
+        # Try old location (for Windows/Streamlit 1.40.1)
+        try:
+            from streamlit.elements.image import image_to_url
+            image_to_url_func = image_to_url
+        except ImportError:
+            # Create compatibility shim if neither location works
+            def image_to_url(image, width=-1, clamp=False, channels="RGB", output_format="auto", image_id=""):
+                """Compatibility shim for image_to_url"""
+                import base64
+                import io
+                from PIL import Image as PILImage
+                
+                if isinstance(image, PILImage.Image):
+                    img = image
+                else:
+                    img = PILImage.fromarray(image)
+                
+                buffer = io.BytesIO()
+                img.save(buffer, format="PNG")
+                img_str = base64.b64encode(buffer.getvalue()).decode()
+                return f"data:image/png;base64,{img_str}"
+            
+            image_to_url_func = image_to_url
+    
+    # Patch the module with the function we found or created
+    if image_to_url_func:
+        st_image.image_to_url = image_to_url_func
+
+# Note: streamlit_drawable_canvas will be imported after streamlit and patch are applied
 import cv2
 import numpy as np
 from PIL import Image
@@ -128,6 +194,20 @@ if not os.environ.get("STREAMLIT_DEBUG"):
 
 # Now import streamlit
 import streamlit as st
+
+# Apply compatibility patch for streamlit_drawable_canvas
+# This must happen after streamlit is imported
+# Patch immediately after streamlit import to catch all subsequent imports
+patch_streamlit_image_compatibility()
+
+# Also ensure the patch is in sys.modules so it persists across imports
+# This is important for Ubuntu where module loading might differ
+import sys
+if 'streamlit.elements.image' in sys.modules:
+    patch_streamlit_image_compatibility()
+
+# Now import streamlit_drawable_canvas after the patch is applied
+from streamlit_drawable_canvas import st_canvas
 
 # Additional logging filter for MediaFileHandler
 class MediaFileHandlerFilter(logging.Filter):

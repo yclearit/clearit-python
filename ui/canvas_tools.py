@@ -1,5 +1,43 @@
 import streamlit as st
 import logging
+
+# Apply compatibility patch before importing streamlit_drawable_canvas
+# This ensures the patch works on Ubuntu (Streamlit 1.52.0) where image_to_url is in a different location
+# than on Windows (Streamlit 1.40.1)
+try:
+    import streamlit.elements.image as st_image
+    if not hasattr(st_image, 'image_to_url'):
+        image_to_url_func = None
+        # Try new location first (Streamlit >= 1.28, like Ubuntu 1.52.0)
+        try:
+            from streamlit.elements.lib.image_utils import image_to_url as new_image_to_url
+            image_to_url_func = new_image_to_url
+        except (ImportError, AttributeError):
+            # Try old location (Streamlit < 1.28, like Windows 1.40.1)
+            try:
+                from streamlit.elements.image import image_to_url
+                image_to_url_func = image_to_url
+            except ImportError:
+                # Fallback: create compatibility shim
+                def image_to_url(image, width=-1, clamp=False, channels="RGB", output_format="auto", image_id=""):
+                    import base64
+                    import io
+                    from PIL import Image as PILImage
+                    if isinstance(image, PILImage.Image):
+                        img = image
+                    else:
+                        img = PILImage.fromarray(image)
+                    buffer = io.BytesIO()
+                    img.save(buffer, format="PNG")
+                    img_str = base64.b64encode(buffer.getvalue()).decode()
+                    return f"data:image/png;base64,{img_str}"
+                image_to_url_func = image_to_url
+        
+        if image_to_url_func:
+            st_image.image_to_url = image_to_url_func
+except (ImportError, AttributeError):
+    pass  # Patch will be applied from app.py
+
 from streamlit_drawable_canvas import st_canvas
 from streamlit_cropper import st_cropper
 from config import Config
