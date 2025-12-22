@@ -20,6 +20,7 @@ sys.path.insert(0, str(project_root))
 from analysis.improved_color_clustering import extract_tattoo_colors, ImprovedColorAnalyzer
 from analysis.click_color_integration import (
     analyze_boundary_ring_numpy,
+    analyze_masked_region_numpy,
     LASER_DATABASE, 
     COLOR_DISPLAY_MAP,
     classify_color,
@@ -127,13 +128,19 @@ class SuppressMediaFileHandlerStderr:
         
         # Check the entire text block first (faster)
         # Also check for the timestamp pattern that Streamlit uses
-        if "MediaFileHandler" in text_str or "Missing file" in text_str:
+        # Match patterns like: "2025-12-04 06:48:08.957 MediaFileHandler: Missing file ..."
+        if ("MediaFileHandler" in text_str or 
+            "Missing file" in text_str or
+            ("MediaFileHandler:" in text_str and ("Missing file" in text_str or ".png" in text_str or ".jpg" in text_str))):
             # Completely suppress these messages
             return
         
-        # Also check for the specific error pattern with timestamp
-        if "MediaFileHandler:" in text_str and ("Missing file" in text_str or ".png" in text_str):
-            return
+        # Also check for hash-like filenames (long hex strings) which are typical of MediaFileHandler
+        # Pattern: long hex string followed by .png or .jpg
+        import re
+        if re.search(r'[0-9a-f]{32,}\.(png|jpg|jpeg)', text_str, re.IGNORECASE):
+            if "MediaFileHandler" in text_str or "Missing file" in text_str:
+                return
             
         # No MediaFileHandler content, write as string (stderr expects strings)
         self.original_stderr.write(text_str)
@@ -219,20 +226,26 @@ class MediaFileHandlerFilter(logging.Filter):
                 return False
             if hasattr(record, 'name') and "MediaFileHandler" in str(record.name):
                 return False
+            # Check for hash-like filenames (long hex strings) which are typical of MediaFileHandler
+            import re
+            if re.search(r'[0-9a-f]{32,}\.(png|jpg|jpeg)', msg, re.IGNORECASE):
+                if "MediaFileHandler" in msg or "Missing file" in msg:
+                    return False
             return True
         except:
             return True
 
 # Apply filter to all loggers
-for logger_name in ["", "root", "streamlit", "streamlit.runtime", "streamlit.runtime.media_file_manager", "streamlit.web.cli"]:
+for logger_name in ["", "root", "streamlit", "streamlit.runtime", "streamlit.runtime.media_file_manager", "streamlit.web.cli", "streamlit.runtime.media_file_manager.media_file_handler"]:
     logger = logging.getLogger(logger_name)
     logger.addFilter(MediaFileHandlerFilter())
-    # Set level to WARNING to suppress INFO level MediaFileHandler messages
-    logger.setLevel(logging.WARNING)
+    # Set level to ERROR to suppress WARNING and INFO level MediaFileHandler messages
+    logger.setLevel(logging.ERROR)
     
     # Also set handlers to ERROR level
     for handler in logger.handlers:
         handler.setLevel(logging.ERROR)
+        handler.addFilter(MediaFileHandlerFilter())
 
 # Try to patch MediaFileHandler directly if it exists
 try:
@@ -290,9 +303,21 @@ from inference.segmentation import SegmentationInference
 from inference.postprocessor import MaskPostprocessor
 from ui.canvas_tools import CanvasTools
 from utils.image_utils import ImageUtils
+from utils.api_client import APIClient
+from utils.pixel_highlighting import PixelHighlighter
+from utils.pdf_report_generator import PDFReportGenerator
+import hashlib
+import tempfile
+import os
+import json
+import time
+from datetime import datetime
 
 # Import improved color analyzer
 from analysis.improved_color_clustering import extract_tattoo_colors, ImprovedColorAnalyzer
+
+# Initialize logger
+logger = logging.getLogger(__name__)
 
 # Clear cache on startup
 st.cache_data.clear()
@@ -319,6 +344,50 @@ session, input_name, output_names = ModelLoader.load_model()
 inference_engine = SegmentationInference(session, input_name, output_names)
 postprocessor = MaskPostprocessor()
 #color_analyzer = ColorClusterAnalyzer()
+
+# -----------------------------
+# INITIALIZE API CLIENT
+# -----------------------------
+if 'api_client' not in st.session_state:
+    st.session_state.api_client = APIClient(base_url="http://localhost:8000")
+    try:
+        health = st.session_state.api_client.health_check()
+        st.sidebar.success("✅ API Connected")
+    except:
+        st.sidebar.warning("⚠️ API Not Connected - Using local processing")
+        st.sidebar.info("Start API: `python -m api.main`")
+
+# -----------------------------
+# API UPLOAD STATUS INDICATOR (Sidebar)
+# -----------------------------
+# Quick check for pending uploads - show in sidebar
+shared_upload_dir_check = Path(tempfile.gettempdir()) / "streamlit_uploads"
+pending_uploads = []
+if shared_upload_dir_check.exists():
+    try:
+        meta_files = list(shared_upload_dir_check.glob("*.meta"))
+        for meta_file in meta_files:
+            try:
+                with open(meta_file, "r") as f:
+                    meta = json.load(f)
+                    if meta.get("status") == "pending":
+                        pending_uploads.append(meta.get("filename", "unknown"))
+            except:
+                pass
+    except:
+        pass
+
+if pending_uploads:
+    st.sidebar.warning(f"📤 {len(pending_uploads)} pending upload(s)")
+    st.sidebar.caption("Click button below to load")
+    if st.sidebar.button("🔄 Refresh & Load Images", use_container_width=True, type="primary"):
+        # Force re-check by clearing processed list for these files
+        if "processed_api_uploads" in st.session_state:
+            for filename in pending_uploads:
+                st.session_state.processed_api_uploads.discard(filename)
+        st.rerun()
+else:
+    st.sidebar.info("✅ No pending uploads")
 
 # -----------------------------
 # SESSION STATE
@@ -388,14 +457,160 @@ if "last_inference_hash" not in st.session_state:
     st.session_state.last_inference_hash = None
 if "cached_inference_result" not in st.session_state:
     st.session_state.cached_inference_result = None
-# Add to your session state initialization at the top
+
+# Track mask changes for auto-update
+if "mask_update_pending" not in st.session_state:
+    st.session_state.mask_update_pending = False
+if "use_api_processing" not in st.session_state:
+    st.session_state.use_api_processing = True  # Toggle to use API or local processing
 
 
 # -----------------------------
-# UPLOAD IMAGE
+# CHECK FOR API-UPLOADED IMAGES
 # -----------------------------
-# Replace the uploaded_file section (around lines 183-203) with this:
+# Check for images uploaded via API in shared directory
+shared_upload_dir = Path(tempfile.gettempdir()) / "streamlit_uploads"
+shared_upload_dir.mkdir(exist_ok=True)
 
+# Display upload directory info in sidebar (for debugging)
+if st.sidebar.checkbox("Show Upload Directory Info", value=False):
+    st.sidebar.info(f"Upload dir: {shared_upload_dir}")
+    if shared_upload_dir.exists():
+        files = list(shared_upload_dir.glob("*"))
+        st.sidebar.write(f"Files: {len(files)}")
+        for f in files[:5]:  # Show first 5
+            st.sidebar.text(f"  - {f.name}")
+
+# Initialize tracking for processed API uploads
+if "processed_api_uploads" not in st.session_state:
+    st.session_state.processed_api_uploads = set()
+
+# Check for new API-uploaded images
+api_uploaded_image = None
+debug_info = []  # For debugging
+
+if shared_upload_dir.exists():
+    # Find all metadata files
+    metadata_files = list(shared_upload_dir.glob("*.meta"))
+    debug_info.append(f"Found {len(metadata_files)} metadata file(s)")
+    
+    for metadata_path in sorted(metadata_files, key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            with open(metadata_path, "r") as f:
+                metadata = json.load(f)
+            
+            filename = metadata.get("filename")
+            file_path_str = metadata.get("file_path", "")
+            file_path = Path(file_path_str)
+            auto_process = metadata.get("auto_process", True)
+            status = metadata.get("status", "pending")
+            
+            debug_info.append(f"Checking: {filename}, status: {status}")
+            
+            # Skip if already processed
+            if filename in st.session_state.processed_api_uploads:
+                debug_info.append(f"  → Already processed, skipping")
+                continue
+            
+            # Check if image file exists
+            if not file_path.exists():
+                debug_info.append(f"  → File not found: {file_path}")
+                # Try alternative path construction
+                file_path = shared_upload_dir / filename
+                debug_info.append(f"  → Trying alternative: {file_path}")
+            
+            if file_path.exists() and file_path.is_file():
+                # Load the image
+                img = cv2.imread(str(file_path))
+                if img is not None:
+                    debug_info.append(f"  → Image loaded successfully: {img.shape}")
+                    api_uploaded_image = {
+                        "image": img,
+                        "filename": filename,
+                        "auto_process": auto_process,
+                        "metadata_path": metadata_path
+                    }
+                    # Mark as processed
+                    st.session_state.processed_api_uploads.add(filename)
+                    break  # Process one at a time
+                else:
+                    debug_info.append(f"  → Failed to load image with cv2.imread")
+            else:
+                debug_info.append(f"  → File path invalid or not a file")
+        except Exception as e:
+            debug_info.append(f"  → Error: {str(e)}")
+            # Show error in sidebar for debugging
+            if st.sidebar.checkbox("Show API Upload Debug Info", value=False):
+                st.sidebar.error(f"Error processing {metadata_path.name}: {str(e)}")
+
+# Show debug info if enabled
+if st.sidebar.checkbox("Show API Upload Debug Info", value=False) and debug_info:
+    with st.sidebar.expander("Debug Info"):
+        for info in debug_info:
+            st.text(info)
+
+# Process API-uploaded image
+if api_uploaded_image is not None:
+    img = api_uploaded_image["image"]
+    filename = api_uploaded_image["filename"]
+    auto_process = api_uploaded_image["auto_process"]
+    
+    # Set images in session state
+    st.session_state.orig_img = img
+    st.session_state.working_img = img.copy()
+    
+    # Reset analysis state
+    st.session_state.show_color_analysis = False
+    st.session_state.boundary_ring_for_analysis = None
+    st.session_state.current_highlighted = None
+    st.session_state.canvas_key += 1
+    st.session_state.mask_canvas_key += 1
+    st.session_state.refined_mask = None
+    
+    # Clear color analysis state
+    st.session_state.detected_colors_working = []
+    st.session_state.detected_colors_frozen = []
+    st.session_state.boundary_ring_working = None
+    st.session_state.highlighted_color = None
+    
+    # Clear caches
+    st.session_state.last_working_img_hash = None
+    st.session_state.last_mask_hash = None
+    st.session_state.last_inference_hash = None
+    st.session_state.cached_inference_result = None
+    
+    # Store the file ID
+    st.session_state.last_uploaded_file_id = f"api_{filename}"
+    
+    # Show success message prominently
+    st.success(f"✅ Image loaded from API: {filename}")
+    st.info("🔄 Processing will start automatically...")
+    
+    # Clean up metadata file (optional - keep image for reference)
+    try:
+        if api_uploaded_image.get("metadata_path"):
+            metadata_path = Path(api_uploaded_image["metadata_path"])
+            if metadata_path.exists():
+                # Update metadata to mark as processed
+                with open(metadata_path, "r") as f:
+                    metadata = json.load(f)
+                metadata["status"] = "processed"
+                metadata["processed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                with open(metadata_path, "w") as f:
+                    json.dump(metadata, f)
+    except Exception as e:
+        # Silently handle metadata update errors
+        pass
+    
+    # Trigger rerun to start processing
+    st.rerun()
+elif pending_uploads and len(pending_uploads) > 0:
+    # Show notification if there are pending uploads but they weren't loaded
+    st.info(f"📤 {len(pending_uploads)} image(s) waiting to be loaded. Click '🔄 Refresh & Load Images' in the sidebar to load them.")
+
+# -----------------------------
+# MANUAL UPLOAD IMAGE
+# -----------------------------
 uploaded_file = st.file_uploader(
     "Choose an image...", 
     type=["jpg", "jpeg", "png", "bmp"]
@@ -829,12 +1044,21 @@ if st.session_state.working_img is not None:
                     if before != after:
                         st.session_state.refined_mask = current_mask.copy()
                         
-                        # Clear color analysis state when mask is modified
-                        st.session_state.detected_colors_working = []
-                        st.session_state.detected_colors_frozen = []
-                        st.session_state.boundary_ring_working = None
-                        st.session_state.highlighted_color = None
-                        st.session_state.last_mask_hash = None
+                        # Calculate mask hash to detect changes for auto-update
+                        current_mask_hash = hashlib.md5(current_mask.tobytes()).hexdigest()
+                        
+                        # If mask changed, trigger auto-update via API
+                        if st.session_state.last_mask_hash != current_mask_hash:
+                            st.session_state.last_mask_hash = current_mask_hash
+                            st.session_state.mask_update_pending = True
+                            
+                            # Clear old results (will be updated by API automatically)
+                            st.session_state.detected_colors_working = []
+                            st.session_state.detected_colors_frozen = []
+                            st.session_state.boundary_ring_working = None
+                            st.session_state.boundary_ring_for_analysis = None
+                            st.session_state.highlighted_color = None
+                            st.session_state.pixel_classifications = None
 
         with col_tools:
             # Show current tool status
@@ -912,50 +1136,112 @@ if st.session_state.working_img is not None:
                 st.session_state.prev_canvas_json = None  # Reset canvas state
                 st.rerun()
     
-    # Create boundary from current mask (single extraction, not duplicate)
-    # Ensure the refined_mask is properly converted to binary (0 or 255, not 0 or 1)
-    if st.session_state.refined_mask is not None:
-        # Convert to binary mask with values 0 or 255
-        binary_mask = ((st.session_state.refined_mask > 127) * 255).astype(np.uint8)
-        # Verify conversion
-        unique_vals = np.unique(binary_mask)
-        if len(unique_vals) > 2:
-            st.sidebar.error(f"❌ Binary mask has {len(unique_vals)} unique values (expected 2)")
-    else:
-        binary_mask = np.zeros(current_mask.shape, dtype=np.uint8)
+    # ========================================================================
+    # AUTO-UPDATE: Process mask when it changes (extract boundary + colors)
+    # ========================================================================
+    # Only process if pending AND not already processing (prevent infinite loop)
+    if (st.session_state.mask_update_pending and 
+        st.session_state.refined_mask is not None and 
+        st.session_state.use_api_processing and
+        not st.session_state.get('_processing_mask', False)):  # Guard against infinite loop
+        
+        # Set processing flag to prevent re-entry
+        st.session_state._processing_mask = True
+        
+        # Check if API is available
+        try:
+            health = st.session_state.api_client.health_check()
+            api_available = True
+        except:
+            api_available = False
+        
+        if api_available:
+            with st.spinner("🔄 Updating boundary and color analysis..."):
+                try:
+                    # FIX: Use ORIGINAL image, not edited_img (which may have erase overlays)
+                    # Color analysis must use original image colors, not edited/erased regions
+                    original_img = st.session_state.orig_img if st.session_state.orig_img is not None else edited_img
+                    
+                    # Process edited mask via API (extracts boundary + analyzes colors)
+                    result = st.session_state.api_client.process_mask(
+                        st.session_state.refined_mask,
+                        original_img,  # Use original image for accurate color analysis
+                        analyze_colors=True,  # Get colors automatically!
+                        skin_profile=st.session_state.get('skin_profile')
+                    )
+                    
+                    # Update everything automatically
+                    # Fix: Check if not None instead of truthy (numpy arrays can't be used in boolean context)
+                    boundary_img = result.get('boundary_image')
+                    if boundary_img is not None:
+                        # FIX: Don't clear existing boundary - just update it
+                        st.session_state.boundary_ring_for_analysis = boundary_img
+                        st.session_state.boundary_ring_working = boundary_img.copy()
+                    
+                    color_analysis = result.get('color_analysis')
+                    if color_analysis is not None:
+                        st.session_state.detected_colors_working = color_analysis.get('colors', [])
+                        st.session_state.detected_colors_frozen = color_analysis.get('colors', []).copy()
+                        st.session_state.pixel_classifications = color_analysis.get('pixel_map_tuples', {})
+                        st.session_state.analysis_id = color_analysis.get('analysis_id')
+                        # Keep show_color_analysis True so button stays visible
+                        st.session_state.show_color_analysis = True
+                    
+                    # Clear flags BEFORE rerun to prevent infinite loop
+                    st.session_state.mask_update_pending = False
+                    st.session_state._processing_mask = False
+                    st.success("✅ Boundary and color analysis updated automatically!")
+                    st.rerun()
+                    
+                except Exception as e:
+                    st.error(f"Auto-update failed: {str(e)}")
+                    st.session_state.mask_update_pending = False
+                    st.session_state._processing_mask = False
+                    # Fall back to local processing
+                    api_available = False
+        
+        if not api_available:
+            # Fallback to local processing
+            st.session_state.mask_update_pending = False
+            st.session_state._processing_mask = False
     
-    # Fixed boundary width at 7.5%
+    # ========================================================================
+    # LOCAL PROCESSING (fallback if API not available)
+    # ========================================================================
+    # FIX: Use original image for boundary extraction (not edited_img which may have overlays)
+    # Color analysis must use original image colors, not edited/erased regions
+    original_img = st.session_state.orig_img if st.session_state.orig_img is not None else edited_img
+    
+    if st.session_state.refined_mask is not None:
+        binary_mask = ((st.session_state.refined_mask > 127) * 255).astype(np.uint8)
+    else:
+        binary_mask = np.zeros(original_img.shape[:2], dtype=np.uint8) if original_img is not None else np.zeros((100, 100), dtype=np.uint8)
+    
     boundary_fraction = 0.075
     
-    # Ensure boundary_ring is always initialized
-    try:
-        if np.any(binary_mask):  # Only extract if mask has content
-            # Extract boundary ring from the mask
-            boundary_ring = MaskPostprocessor.extract_boundary_ring_from_binary_mask(
-                edited_img, binary_mask, boundary_fraction=boundary_fraction
-            )
-            # Ensure boundary_ring is not None
-            if boundary_ring is None:
-                boundary_ring = np.zeros_like(edited_img)
-            # Debug
-            boundary_pixels = np.sum(boundary_ring > 0)
-            if boundary_pixels == 0:
-                st.warning(f"⚠️ Mask has {np.sum(binary_mask)} pixels but boundary extraction returned 0 pixels")
-        else:
-            # Create empty boundary if mask is empty
-            boundary_ring = np.zeros_like(edited_img)
-    except Exception as e:
-        # Fallback: create empty boundary on error
-        st.warning(f"⚠️ Error extracting boundary ring: {str(e)}")
-        boundary_ring = np.zeros_like(edited_img)
-    
-    # Store the boundary ring for analysis (only the outer edge region, not the entire mask)
-    # This is the specific region inside the boundary that we want to analyze
-    if boundary_ring is not None and np.any(boundary_ring > 0):
-        # Store the boundary ring image for analysis
-        st.session_state.boundary_ring_for_analysis = boundary_ring.copy()
+    # Only do local processing if API didn't provide boundary
+    # Fix: Check if None explicitly (not truthy) to avoid numpy array boolean issues
+    boundary_ring = None
+    if st.session_state.boundary_ring_for_analysis is None:
+        try:
+            if np.any(binary_mask):
+                boundary_ring = MaskPostprocessor.extract_boundary_ring_from_binary_mask(
+                    original_img, binary_mask, boundary_fraction=boundary_fraction  # Use original image
+                )
+                if boundary_ring is None:
+                    boundary_ring = np.zeros_like(original_img)
+            else:
+                boundary_ring = np.zeros_like(original_img)
+            
+            # Fix: Check if not None and has content using np.any() instead of truthy check
+            if boundary_ring is not None and np.any(boundary_ring > 0):
+                st.session_state.boundary_ring_for_analysis = boundary_ring.copy()
+        except Exception as e:
+            st.warning(f"⚠️ Error extracting boundary ring: {str(e)}")
+            boundary_ring = np.zeros_like(original_img) if original_img is not None else np.zeros((100, 100, 3), dtype=np.uint8)
     else:
-        st.session_state.boundary_ring_for_analysis = None
+        # Use API-provided boundary
+        boundary_ring = st.session_state.boundary_ring_for_analysis
 
     # ------------------------------------------------------------
     # TWO-COLUMN LAYOUT: Boundary Ring + Color Analysis
@@ -1017,52 +1303,6 @@ if st.session_state.working_img is not None:
                 enhanced[boundary_mask] = boundary_ring[boundary_mask]
             else:
                 enhanced = edited_img
-            
-            # Apply color highlighting if a color is selected
-            highlighted_color_idx = st.session_state.get('highlighted_color')
-            working_colors_check = st.session_state.get("detected_colors_working", [])
-            if (highlighted_color_idx is not None and 
-                st.session_state.pixel_classifications is not None and
-                working_colors_check and 
-                0 <= highlighted_color_idx < len(working_colors_check)):
-                
-                # Get the color name to highlight
-                color_to_highlight = working_colors_check[highlighted_color_idx].get('color')
-                
-                # Get image dimensions
-                eh, ew = enhanced.shape[:2]
-                
-                # Create highlight overlay (same size as enhanced image) - use BGR format
-                highlight_overlay = np.zeros((eh, ew, 3), dtype=np.uint8)
-                
-                # Highlight pixels of the selected color
-                # pixel_classifications coordinates are relative to boundary ring, which matches original image size
-                highlighted_count = 0
-                for (x, y), pixel_color in st.session_state.pixel_classifications.items():
-                    if pixel_color == color_to_highlight:
-                        # Clamp coordinates to image size
-                        if 0 <= y < eh and 0 <= x < ew:
-                            # Draw a bright red highlight (BGR format: Blue=0, Green=0, Red=255)
-                            # Use a slightly larger circle for better visibility
-                            cv2.circle(highlight_overlay, (x, y), 3, (0, 0, 255), -1)  # Red in BGR
-                            highlighted_count += 1
-                
-                if highlighted_count > 0:
-                    # Create mask for highlighted pixels
-                    highlight_mask = np.any(highlight_overlay > 0, axis=-1)
-                    
-                    # Blend: fade non-highlighted areas, keep highlighted areas bright with red tint
-                    enhanced_blended = enhanced.copy()
-                    # Fade non-highlighted areas more
-                    enhanced_blended[~highlight_mask] = (enhanced_blended[~highlight_mask] * 0.4).astype(np.uint8)
-                    # Add red tint to highlighted pixels (blend red overlay with original)
-                    enhanced_blended[highlight_mask] = cv2.addWeighted(
-                        enhanced_blended[highlight_mask], 0.6,
-                        highlight_overlay[highlight_mask], 0.4, 0
-                    )
-                    enhanced = enhanced_blended
-                    
-                    st.info(f"🔴 Highlighting {color_to_highlight.replace('_', ' ').title()}: {highlighted_count} pixels")
 
             # Resize for display only - ensure image is always shown
             try:
@@ -1084,6 +1324,51 @@ if st.session_state.working_img is not None:
                     st.caption(f"📐 Canvas: 450×300 (fallback)")
                 except:
                     st.error("Failed to display image")
+
+        # ------------------------------------------------------------
+        # Highlighted color preview (PLAIN ORIGINAL IMAGE, no boundary/mask overlay)
+        # ------------------------------------------------------------
+        highlighted_color_idx = st.session_state.get('highlighted_color')
+        working_colors_check = st.session_state.get("detected_colors_working", [])
+        if (highlighted_color_idx is not None and
+            st.session_state.pixel_classifications is not None and
+            working_colors_check and
+            0 <= highlighted_color_idx < len(working_colors_check)):
+
+            color_to_highlight = working_colors_check[highlighted_color_idx].get('color')
+            pixels = PixelHighlighter.get_pixels_for_color(
+                st.session_state.pixel_classifications,
+                color_to_highlight
+            )
+
+            if pixels and original_img is not None:
+                st.markdown("### 🔍 Highlight on Original Image")
+                try:
+                    highlight_base = original_img.copy()  # plain original image (BGR)
+
+                    # Use the pigment's actual display color for highlighting (not red).
+                    # `working_colors_check[*]['rgb']` is in RGB, PixelHighlighter expects BGR.
+                    rgb = working_colors_check[highlighted_color_idx].get('rgb')
+                    if rgb and isinstance(rgb, (list, tuple)) and len(rgb) == 3:
+                        r, g, b = [int(v) for v in rgb]
+                        highlight_bgr = (b, g, r)
+                    else:
+                        highlight_bgr = (0, 0, 255)  # fallback (red)
+
+                    highlighted_img = PixelHighlighter.highlight_pixels(
+                        highlight_base,
+                        pixels,
+                        highlight_color=highlight_bgr,
+                        fade_non_highlighted=True,    # dull background for contrast
+                        fade_alpha=0.30
+                    )
+                    highlighted_display = ImageUtils.resize_for_display(highlighted_img)
+                    if isinstance(highlighted_display, Image.Image):
+                        highlighted_display = np.array(highlighted_display)
+                    st.image(highlighted_display, channels="RGB")
+                    st.caption(f"Highlighting: {color_to_highlight.replace('_', ' ').title()} ({len(pixels)} pixels)")
+                except Exception as e:
+                    st.warning(f"⚠️ Could not render highlight preview: {str(e)}")
 
         # Skin Profile Selection Section
         st.markdown("---")
@@ -1244,21 +1529,48 @@ if st.session_state.working_img is not None:
                     
                     st.success(f"✅ Skin profile created from region ({x1}, {y1}) to ({x2}, {y2})")
                     
-                    # Re-run analysis with new skin profile
-                    if st.session_state.get("show_color_analysis", False):
+                    # Re-run analysis with new skin profile (auto-update via API)
+                    # FIX: Don't clear boundary - just trigger reprocessing
+                    if st.session_state.refined_mask is not None and st.session_state.use_api_processing:
+                        st.session_state.mask_update_pending = True  # Trigger reprocessing with new skin profile
+                        # Keep show_color_analysis True so button stays visible
+                        if not st.session_state.get("show_color_analysis", False):
+                            st.session_state.show_color_analysis = True
+                    elif st.session_state.get("show_color_analysis", False):
                         st.session_state.detected_colors_working = None
+                        # Trigger local reprocessing
+                        st.session_state.mask_update_pending = True
             
+            # Clear pending flag and exit selection mode
             st.session_state.pending_skin_profile = None
             st.session_state.skin_select_mode = False
             st.session_state.skin_select_canvas_key += 1
+            # FIX: Only rerun once at the end - don't rerun twice
+            # The mask_update_pending will trigger auto-update on next render
             st.rerun()
 
         st.markdown("---")
         
-        # Color Analysis button
-        if st.button("Perform Color Analysis", type="primary", use_container_width=True):
-            st.session_state.show_color_analysis = True
-            st.rerun()
+        # Color Analysis button - ALWAYS visible when boundary exists
+        # Show button even if color analysis is active (allows re-analysis)
+        boundary_available = st.session_state.boundary_ring_for_analysis is not None
+        if boundary_available:
+            try:
+                has_content = np.any(st.session_state.boundary_ring_for_analysis > 0) if st.session_state.boundary_ring_for_analysis is not None else False
+                boundary_available = has_content
+            except:
+                boundary_available = False
+        
+        if boundary_available:
+            # Button is always visible when boundary exists
+            if st.button("Perform Color Analysis", type="primary", use_container_width=True):
+                st.session_state.show_color_analysis = True
+                # If colors already exist, clear them to trigger re-analysis
+                if st.session_state.detected_colors_working:
+                    st.session_state.detected_colors_working = []
+                st.rerun()
+        else:
+            st.warning("⚠️ No boundary detected - extract boundary first")
         
         # Highlight status and clear button
         highlighted_color_idx = st.session_state.get('highlighted_color')
@@ -1273,192 +1585,336 @@ if st.session_state.working_img is not None:
                     st.session_state.highlighted_color = None
                     st.rerun()
         
+        # Show status and Generate Report button
         if st.session_state.get("show_color_analysis", False):
-            st.success("✅ Color analysis active!")
-        elif st.session_state.boundary_ring_for_analysis is not None and np.any(st.session_state.boundary_ring_for_analysis > 0):
-            st.info("Click button to start color analysis")
-        else:
-            st.warning("No boundary detected")
+            if st.session_state.detected_colors_working and len(st.session_state.detected_colors_working) > 0:
+                st.success("✅ Color analysis active!")
+                
+                # Generate Report button (only show when colors are available)
+                st.markdown("---")
+                if st.button("📄 Generate Report", type="primary", use_container_width=True):
+                    try:
+                        # Prepare images for report
+                        original_img = st.session_state.orig_img if st.session_state.orig_img is not None else edited_img
+                        segmented_img = None  # Will be created from mask
+                        mask_for_report = st.session_state.refined_mask if st.session_state.refined_mask is not None else None
+                        boundary_img = st.session_state.boundary_ring_for_analysis
+                        color_data = st.session_state.detected_colors_working
+                        
+                        # Create temporary file for PDF
+                        with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf', dir=tempfile.gettempdir()) as tmp_file:
+                            pdf_path = tmp_file.name
+                        
+                        # Generate PDF
+                        with st.spinner("📄 Generating PDF report..."):
+                            success = PDFReportGenerator.generate_report(
+                                original_image=original_img,
+                                segmented_image=None,  # Will be created from mask
+                                mask=mask_for_report,
+                                boundary_image=boundary_img,
+                                color_data=color_data,
+                                output_path=pdf_path
+                            )
+                        
+                        if success:
+                            # Read PDF file
+                            with open(pdf_path, 'rb') as pdf_file:
+                                pdf_bytes = pdf_file.read()
+                            
+                            # Generate filename with timestamp
+                            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+                            filename = f"tattoo_analysis_report_{timestamp}.pdf"
+                            
+                            # Provide download button
+                            st.download_button(
+                                label="📥 Download PDF Report",
+                                data=pdf_bytes,
+                                file_name=filename,
+                                mime="application/pdf",
+                                use_container_width=True
+                            )
+                            
+                            # Clean up temp file
+                            try:
+                                os.unlink(pdf_path)
+                            except:
+                                pass
+                            
+                            st.success("✅ PDF report generated successfully!")
+                        else:
+                            st.error("❌ Failed to generate PDF report. Check console for errors.")
+                            try:
+                                os.unlink(pdf_path)
+                            except:
+                                pass
+                    except Exception as e:
+                        st.error(f"❌ Error generating report: {str(e)}")
+                        logger.error(f"Report generation error: {str(e)}", exc_info=True)
+            else:
+                st.info("🔄 Color analysis in progress...")
+        elif boundary_available:
+            st.info("💡 Click button above to start color analysis")
 
     # ------------------------------------------------------------
     # COLOR ANALYSIS SECTION - COMPLETE FIX
     # ------------------------------------------------------------
     
-    # Initialize color analysis if needed
+    # Initialize color analysis if needed (only if not already done by API)
     if st.session_state.get("show_color_analysis", False):
         if (st.session_state.boundary_ring_for_analysis is not None and 
             (st.session_state.detected_colors_working is None or len(st.session_state.detected_colors_working) == 0)):
             
-            # Perform initial color analysis using click_color logic
-            # Analyze ONLY the boundary ring region (outer edge of the mask)
+            # Try API first, fallback to local processing
             boundary_img = st.session_state.boundary_ring_for_analysis
             
-            if boundary_img is not None and np.any(boundary_img > 0):
-                # Check image size and downsample if too large for faster processing
-                h, w = boundary_img.shape[:2]
-                total_pixels = h * w
-                
-                # Show progress indicator for color analysis
-                progress_bar = st.progress(0)
-                status_text = st.empty()
-                
-                # Downsample large images for faster analysis (we don't need pixel-perfect accuracy)
-                # Keep max dimension at 1000px for reasonable processing time
-                max_dimension = 1000
-                if max(h, w) > max_dimension:
-                    scale_factor = max_dimension / max(h, w)
-                    new_w = int(w * scale_factor)
-                    new_h = int(h * scale_factor)
-                    boundary_img_resized = cv2.resize(boundary_img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-                    status_text.info(f"🔄 Downsampling image from {w}x{h} to {new_w}x{new_h} for faster analysis...")
-                    # Store scale factor for mapping results back to original coordinates
-                    scale_factor_stored = scale_factor
+            # Check if API is available
+            try:
+                if st.session_state.use_api_processing:
+                    health = st.session_state.api_client.health_check()
+                    api_available = True
                 else:
-                    boundary_img_resized = boundary_img
-                    scale_factor_stored = 1.0
-                
-                if total_pixels > 500000:  # > 500K pixels
-                    status_text.warning(f"⚠️ Large image detected. Analysis may take 10-30 seconds...")
-                else:
-                    status_text.info("🔄 Starting color analysis...")
-                
-                try:
-                    # Progress callback function with error handling
-                    def update_progress(progress, message):
-                        try:
-                            progress_bar.progress(min(1.0, max(0.0, progress)))
-                            status_text.info(message)
-                        except Exception as e:
-                            # Silently fail on progress updates - don't break analysis
-                            pass
+                    api_available = False
+            except:
+                api_available = False
+            
+            if api_available:
+                # Use API for color analysis (mask-aware)
+                with st.spinner("🔄 Analyzing colors via API..."):
+                    try:
+                        # Prefer the mask-aware endpoint so we analyze ALL pixels in the segmentation mask,
+                        # not just the boundary ring.
+                        analysis_img = st.session_state.orig_img if st.session_state.orig_img is not None else None
+                        if analysis_img is None:
+                            analysis_img = st.session_state.working_img if st.session_state.working_img is not None else None
+                        mask_for_analysis = st.session_state.get('refined_mask')
+
+                        if analysis_img is None or mask_for_analysis is None or not np.any(mask_for_analysis > 0):
+                            raise ValueError("Missing image or refined mask for mask-based color analysis")
+
+                        result = st.session_state.api_client.process_mask(
+                            mask_for_analysis,
+                            analysis_img,
+                            analyze_colors=True,
+                            skin_profile=st.session_state.get('skin_profile')
+                        )
+
+                        # Update boundary too (keeps UI consistent if backend boundary logic changes)
+                        boundary_img_from_api = result.get('boundary_image')
+                        if boundary_img_from_api is not None:
+                            st.session_state.boundary_ring_for_analysis = boundary_img_from_api
+                            st.session_state.boundary_ring_working = boundary_img_from_api.copy()
+
+                        color_analysis = result.get('color_analysis', {}) or {}
+                        st.session_state.detected_colors_working = color_analysis.get('colors', [])
+                        st.session_state.detected_colors_frozen = (color_analysis.get('colors', []) or []).copy()
+                        st.session_state.pixel_classifications = color_analysis.get('pixel_map_tuples', {})
+                        st.session_state.analysis_id = color_analysis.get('analysis_id')
+                        st.success("✅ Color analysis complete!")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"API color analysis failed: {str(e)}")
+                        api_available = False  # Fall back to local
+            
+            if not api_available:
+                # Fallback to local processing (original code)
+                # Perform initial color analysis using click_color logic
+                # Analyze ALL pixels inside the segmentation mask (full tattoo region)
+
+                analysis_img = st.session_state.orig_img if st.session_state.orig_img is not None else None
+                if analysis_img is None:
+                    analysis_img = st.session_state.working_img if st.session_state.working_img is not None else None
+                mask_for_analysis = st.session_state.get('refined_mask')
+
+                if analysis_img is not None and mask_for_analysis is not None and np.any(mask_for_analysis > 0):
+                    # Ensure mask matches image size
+                    if mask_for_analysis.shape[:2] != analysis_img.shape[:2]:
+                        mask_for_analysis = cv2.resize(
+                            mask_for_analysis,
+                            (analysis_img.shape[1], analysis_img.shape[0]),
+                            interpolation=cv2.INTER_NEAREST
+                        )
+
+                    # Check image size and downsample if too large for faster processing
+                    h, w = analysis_img.shape[:2]
+                    total_pixels = h * w
                     
-                    # Use the boundary ring analysis function (analyzes only pixels in the boundary ring)
-                    # Pass progress callback for updates
-                    distribution, pixel_classifications = analyze_boundary_ring_numpy(
-                        boundary_img_resized,
-                        skin_profile=st.session_state.skin_profile,
-                        progress_callback=update_progress
-                    )
+                    # Show progress indicator for color analysis
+                    progress_bar = st.progress(0)
+                    status_text = st.empty()
                     
-                    # Scale pixel classifications back to original image coordinates if we downsampled
-                    if scale_factor_stored != 1.0:
-                        pixel_classifications_scaled = {}
-                        for (x, y), color in pixel_classifications.items():
-                            # Scale coordinates back to original size
-                            orig_x = int(x / scale_factor_stored)
-                            orig_y = int(y / scale_factor_stored)
-                            pixel_classifications_scaled[(orig_x, orig_y)] = color
-                        pixel_classifications = pixel_classifications_scaled
-                    progress_bar.progress(1.0)
-                    status_text.success("✅ Color analysis complete!")
-                except Exception as e:
-                    progress_bar.empty()
-                    status_text.error(f"❌ Error during color analysis: {str(e)}")
-                    st.exception(e)
-                    st.session_state.show_color_analysis = False
-                    st.rerun()
-                
-                # Convert to format compatible with existing UI
-                colors_data = []
-                for item in distribution:
-                    color_name = item['color']
-                    laser_info = item.get('laser', {})
-                    primary = laser_info.get('primary', {})
+                    # Downsample large images for faster analysis (we don't need pixel-perfect accuracy)
+                    # Keep max dimension at 1000px for reasonable processing time
+                    max_dimension = 1000
+                    if max(h, w) > max_dimension:
+                        scale_factor = max_dimension / max(h, w)
+                        new_w = int(w * scale_factor)
+                        new_h = int(h * scale_factor)
+                        analysis_img_resized = cv2.resize(analysis_img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+                        mask_resized = cv2.resize(mask_for_analysis, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+                        status_text.info(f"🔄 Downsampling image from {w}x{h} to {new_w}x{new_h} for faster analysis...")
+                        # Store scale factor for mapping results back to original coordinates
+                        scale_factor_stored = scale_factor
+                    else:
+                        analysis_img_resized = analysis_img
+                        mask_resized = mask_for_analysis
+                        scale_factor_stored = 1.0
                     
-                    # Get color hex from display map
-                    color_hex = COLOR_DISPLAY_MAP.get(color_name, "#999999")
-                    # Convert hex to RGB
-                    hex_clean = color_hex.lstrip('#')
-                    r, g, b = tuple(int(hex_clean[i:i+2], 16) for i in (0, 2, 4))
+                    if total_pixels > 500000:  # > 500K pixels
+                        status_text.warning(f"⚠️ Large image detected. Analysis may take 10-30 seconds...")
+                    else:
+                        status_text.info("🔄 Starting color analysis...")
                     
-                    # Calculate HSV
-                    h, s, v = rgb_to_hsv(r, g, b)
+                    try:
+                        # Progress callback function with error handling
+                        def update_progress(progress, message):
+                            try:
+                                progress_bar.progress(min(1.0, max(0.0, progress)))
+                                status_text.info(message)
+                            except Exception as e:
+                                # Silently fail on progress updates - don't break analysis
+                                pass
+                        
+                        # Analyze all pixels INSIDE the segmentation mask.
+                        # Pass progress callback for updates.
+                        distribution, pixel_classifications = analyze_masked_region_numpy(
+                            analysis_img_resized,
+                            mask_resized,
+                            skin_profile=st.session_state.skin_profile,
+                            progress_callback=update_progress
+                        )
+                        
+                        # Scale pixel classifications back to original image coordinates if we downsampled
+                        if scale_factor_stored != 1.0:
+                            pixel_classifications_scaled = {}
+                            for (x, y), color in pixel_classifications.items():
+                                # Scale coordinates back to original size
+                                orig_x = int(x / scale_factor_stored)
+                                orig_y = int(y / scale_factor_stored)
+                                pixel_classifications_scaled[(orig_x, orig_y)] = color
+                            pixel_classifications = pixel_classifications_scaled
+                        progress_bar.progress(1.0)
+                        status_text.success("✅ Color analysis complete!")
+                    except Exception as e:
+                        progress_bar.empty()
+                        status_text.error(f"❌ Error during color analysis: {str(e)}")
+                        st.exception(e)
+                        st.session_state.show_color_analysis = False
+                        st.rerun()
                     
-                    colors_data.append({
-                        'color': color_name,
-                        'rgb': (r, g, b),
-                        'hsv': (h, s, v),
-                        'pixel_count': item['count'],
-                        'percentage': item['percentage'],
-                        'laser': {
-                            'wavelength': primary.get('wavelength', 'N/A'),
-                            'type': primary.get('type', 'N/A'),
-                            'effectiveness': primary.get('effectiveness', 'Unknown'),
-                            'spot_size': laser_info.get('spotSize', 'N/A'),
-                            'fluence': laser_info.get('fluence', 'N/A'),
-                            'notes': laser_info.get('notes', ''),
-                            'alternate': laser_info.get('alternate')
-                        },
-                        'category': color_name.replace('_', ' ').title()
-                    })
-                
-                # Verify no overlaps before storing
-                # Build pixel sets per color to verify uniqueness
-                pixel_sets = {}
-                for (x, y), color in pixel_classifications.items():
-                    if color not in pixel_sets:
-                        pixel_sets[color] = set()
-                    pixel_sets[color].add((x, y))
-                
-                # Check for any overlapping pixels between colors
-                color_list = list(pixel_sets.keys())
-                total_overlaps = 0
-                for i, color1 in enumerate(color_list):
-                    for color2 in color_list[i+1:]:
-                        overlap = pixel_sets[color1] & pixel_sets[color2]
-                        if overlap:
-                            total_overlaps += len(overlap)
-                            # Remove from color2 (keep in color1)
-                            pixel_sets[color2] -= overlap
-                            # Update pixel_classifications
-                            for pixel in overlap:
-                                if pixel in pixel_classifications:
-                                    pixel_classifications[pixel] = color1
-                
-                if total_overlaps > 0:
-                    st.warning(f"⚠️ Fixed {total_overlaps} overlapping pixels - re-running analysis")
-                    # Recalculate distribution with corrected classifications
-                    counts_corrected = {}
-                    for (x, y), color in pixel_classifications.items():
-                        if color in ("white", "other", "skin"):
-                            continue
-                        counts_corrected[color] = counts_corrected.get(color, 0) + 1
-                    
-                    total_corrected = sum(counts_corrected.values()) or 1
+                    # Convert to format compatible with existing UI
                     colors_data = []
-                    for color, count in sorted(counts_corrected.items(), key=lambda kv: kv[1], reverse=True):
-                        percentage = (count / total_corrected) * 100.0
-                        laser = LASER_DATABASE.get(color, None)
-                        primary = laser.get('primary', {}) if laser else {}
-                        color_hex = COLOR_DISPLAY_MAP.get(color, "#999999")
+                    for item in distribution:
+                        # FIX: Skip colors with 0.0% or very low percentages (< 0.05% rounds to 0.0%)
+                        # Also skip colors with very few pixels (< 10 pixels is likely noise)
+                        percentage = item.get('percentage', 0)
+                        pixel_count = item.get('count', 0)
+                        if percentage < 0.05 or pixel_count < 10 or pixel_count == 0:
+                            continue
+                        
+                        color_name = item['color']
+                        laser_info = item.get('laser', {})
+                        primary = laser_info.get('primary', {})
+                        
+                        # Get color hex from display map
+                        color_hex = COLOR_DISPLAY_MAP.get(color_name, "#999999")
+                        # Convert hex to RGB
                         hex_clean = color_hex.lstrip('#')
                         r, g, b = tuple(int(hex_clean[i:i+2], 16) for i in (0, 2, 4))
+                        
+                        # Calculate HSV
                         h, s, v = rgb_to_hsv(r, g, b)
                         
                         colors_data.append({
-                            'color': color,
+                            'color': color_name,
                             'rgb': (r, g, b),
                             'hsv': (h, s, v),
-                            'pixel_count': count,
-                            'percentage': percentage,
+                            'pixel_count': item['count'],
+                            'percentage': item['percentage'],
                             'laser': {
                                 'wavelength': primary.get('wavelength', 'N/A'),
                                 'type': primary.get('type', 'N/A'),
                                 'effectiveness': primary.get('effectiveness', 'Unknown'),
-                                'spot_size': laser.get('spotSize', 'N/A') if laser else 'N/A',
-                                'fluence': laser.get('fluence', 'N/A') if laser else 'N/A',
-                                'notes': laser.get('notes', '') if laser else '',
-                                'alternate': laser.get('alternate') if laser else None
+                                'spot_size': laser_info.get('spotSize', 'N/A'),
+                                'fluence': laser_info.get('fluence', 'N/A'),
+                                'notes': laser_info.get('notes', ''),
+                                'alternate': laser_info.get('alternate')
                             },
-                            'category': color.replace('_', ' ').title()
+                            'category': color_name.replace('_', ' ').title()
                         })
-                
-                st.session_state.detected_colors_working = colors_data
-                st.session_state.detected_colors_frozen = colors_data.copy()
-                # Store the boundary ring for display
-                st.session_state.boundary_ring_working = boundary_img.copy()
-                st.session_state.pixel_classifications = pixel_classifications
-                st.rerun()
+                    
+                    # Verify no overlaps before storing
+                    # Build pixel sets per color to verify uniqueness
+                    pixel_sets = {}
+                    for (x, y), color in pixel_classifications.items():
+                        if color not in pixel_sets:
+                            pixel_sets[color] = set()
+                        pixel_sets[color].add((x, y))
+                    
+                    # Check for any overlapping pixels between colors
+                    color_list = list(pixel_sets.keys())
+                    total_overlaps = 0
+                    for i, color1 in enumerate(color_list):
+                        for color2 in color_list[i+1:]:
+                            overlap = pixel_sets[color1] & pixel_sets[color2]
+                            if overlap:
+                                total_overlaps += len(overlap)
+                                # Remove from color2 (keep in color1)
+                                pixel_sets[color2] -= overlap
+                                # Update pixel_classifications
+                                for pixel in overlap:
+                                    if pixel in pixel_classifications:
+                                        pixel_classifications[pixel] = color1
+                    
+                    if total_overlaps > 0:
+                        st.warning(f"⚠️ Fixed {total_overlaps} overlapping pixels - re-running analysis")
+                        # Recalculate distribution with corrected classifications
+                        counts_corrected = {}
+                        for (x, y), color in pixel_classifications.items():
+                            if color in ("white", "other", "skin"):
+                                continue
+                            counts_corrected[color] = counts_corrected.get(color, 0) + 1
+                        
+                        total_corrected = sum(counts_corrected.values()) or 1
+                        colors_data = []
+                        for color, count in sorted(counts_corrected.items(), key=lambda kv: kv[1], reverse=True):
+                            percentage = (count / total_corrected) * 100.0
+                            
+                            # FIX: Skip colors with 0.0% or very low percentages (< 0.05% rounds to 0.0%)
+                            # Also skip colors with very few pixels (< 10 pixels is likely noise)
+                            if percentage < 0.05 or count < 10 or count == 0:
+                                continue
+                            
+                            laser = LASER_DATABASE.get(color, None)
+                            primary = laser.get('primary', {}) if laser else {}
+                            color_hex = COLOR_DISPLAY_MAP.get(color, "#999999")
+                            hex_clean = color_hex.lstrip('#')
+                            r, g, b = tuple(int(hex_clean[i:i+2], 16) for i in (0, 2, 4))
+                            h, s, v = rgb_to_hsv(r, g, b)
+                            
+                            colors_data.append({
+                                'color': color,
+                                'rgb': (r, g, b),
+                                'hsv': (h, s, v),
+                                'pixel_count': count,
+                                'percentage': percentage,
+                                'laser': {
+                                    'wavelength': primary.get('wavelength', 'N/A'),
+                                    'type': primary.get('type', 'N/A'),
+                                    'effectiveness': primary.get('effectiveness', 'Unknown'),
+                                    'spot_size': laser.get('spotSize', 'N/A') if laser else 'N/A',
+                                    'fluence': laser.get('fluence', 'N/A') if laser else 'N/A',
+                                    'notes': laser.get('notes', '') if laser else '',
+                                    'alternate': laser.get('alternate') if laser else None
+                                },
+                                'category': color.replace('_', ' ').title()
+                            })
+                    
+                    st.session_state.detected_colors_working = colors_data
+                    st.session_state.detected_colors_frozen = colors_data.copy()
+                    # Store the boundary ring for display
+                    st.session_state.boundary_ring_working = boundary_img.copy()
+                    st.session_state.pixel_classifications = pixel_classifications
+                    st.rerun()
 
     # Safe state access with fallbacks
     working_colors = st.session_state.get("detected_colors_working", [])

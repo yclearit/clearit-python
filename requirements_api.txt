@@ -1,0 +1,19 @@
+# API Dependencies
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.0.0
+python-multipart>=0.0.6
+websockets>=12.0
+
+# Image Processing (already in main requirements)
+# numpy
+# opencv-python
+# Pillow
+
+# HTTP Client
+requests>=2.31.0
+
+# Optional: For production deployment
+# gunicorn
+# redis  # For job storage and caching
+

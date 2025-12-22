@@ -556,6 +556,13 @@ def analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=None,
         # Process batch - vectorize where possible
         for idx, (r, g, b) in enumerate(batch_pixels):
             y, x = batch_coords[idx]
+
+            # NOTE:
+            # We intentionally do NOT skip pure (0,0,0) pixels here.
+            # True tattoo ink can legitimately be pure/near-pure black.
+            # Background exclusion should be done via the alpha channel (transparent outside ROI),
+            # which is how both boundary-ring and mask-based analyzers should gate "valid" pixels.
+            
             # Classify pixel - this function uses if-elif-else to ensure exactly one result
             cls = classify_color(int(r), int(g), int(b), skin_profile=skin_profile)
             
@@ -706,14 +713,30 @@ def analyze_boundary_ring_numpy(boundary_ring_bgr, skin_profile=None, progress_c
     """
     # Convert BGR to RGB
     rgb_image = cv2.cvtColor(boundary_ring_bgr, cv2.COLOR_BGR2RGB)
-    
-    # Convert to PIL for compatibility
-    pil_image = Image.fromarray(rgb_image)
-    
-    # Use the same analysis function
-    return analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=skin_profile, progress_callback=progress_callback)
 
-def analyze_masked_region_numpy(image_bgr, binary_mask, skin_profile=None):
+    # Boundary rings are typically rendered on a black background. Exclude background via alpha,
+    # instead of relying on brittle "skip pure black" heuristics (which would break true black ink).
+    #
+    # Heuristic: any pixel with at least one channel > 10 counts as "ink" for boundary extraction.
+    not_background = np.any(rgb_image > 10, axis=-1)
+
+    h, w = rgb_image.shape[:2]
+    rgba_image = np.zeros((h, w, 4), dtype=np.uint8)
+    rgba_image[:, :, :3] = rgb_image
+    rgba_image[:, :, 3] = np.where(not_background, 255, 0).astype(np.uint8)
+
+    # Convert to PIL for compatibility (RGBA so analyze_image_pil_with_pixels can use alpha gating)
+    pil_image = Image.fromarray(rgba_image)
+
+    # Use the same analysis function
+    return analyze_image_pil_with_pixels(
+        pil_image,
+        sampling_rate=1,
+        skin_profile=skin_profile,
+        progress_callback=progress_callback
+    )
+
+def analyze_masked_region_numpy(image_bgr, binary_mask, skin_profile=None, progress_callback=None):
     """
     Analyze only pixels inside the mask (tattoo area) from the image.
     
@@ -752,5 +775,10 @@ def analyze_masked_region_numpy(image_bgr, binary_mask, skin_profile=None):
     pil_image = Image.fromarray(rgba_image)
     
     # Use the same analysis function (it will skip transparent pixels automatically)
-    return analyze_image_pil_with_pixels(pil_image, sampling_rate=1, skin_profile=skin_profile)
+    return analyze_image_pil_with_pixels(
+        pil_image,
+        sampling_rate=1,
+        skin_profile=skin_profile,
+        progress_callback=progress_callback
+    )
 
